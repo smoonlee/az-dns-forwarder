@@ -1,9 +1,10 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  creationTimestamp: null
   labels:
     app: az-dns-forwarder
+    app.kubernetes.io/name: az-dns-forwarder
+    app.kubernetes.io/managed-by: containerization-assist
   name: az-dns-forwarder
 spec:
   replicas: 3
@@ -13,39 +14,117 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-        maxSurge: 25%
-        maxUnavailable: 25%
+      maxSurge: 1
+      maxUnavailable: 0
   template:
     metadata:
-      creationTimestamp: null
       labels:
         app: az-dns-forwarder
+        app.kubernetes.io/name: az-dns-forwarder
     spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: az-dns-forwarder
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: az-dns-forwarder
       containers:
-        - image: <image-url-here-please>:latest
+        - image: ghcr.io/smoonlee/az-dns-forwarder:v1
+          imagePullPolicy: Always
           name: bind
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
           ports:
-          - containerPort: 53
-            protocol: UDP
-          resources: {}
-status: {}
+            - name: dns-udp
+              containerPort: 53
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 53
+              protocol: TCP
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  dig @127.0.0.1 hostname.bind CH TXT +short +tries=1 +time=2 |
+                  grep -Fx '"az-dns-forwarder"'
+            periodSeconds: 10
+            timeoutSeconds: 4
+          livenessProbe:
+            tcpSocket:
+              port: dns-tcp
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: runtime
+              mountPath: /run/named
+            - name: cache
+              mountPath: /var/cache/bind
+      volumes:
+        - name: runtime
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  creationTimestamp: null
   labels:
     app: az-dns-forwarder
+    app.kubernetes.io/name: az-dns-forwarder
+    app.kubernetes.io/managed-by: containerization-assist
   name: az-dns-forwarder
   annotations:
     service.beta.kubernetes.io/azure-load-balancer-internal: "true"
 spec:
   ports:
-  - port: 53
-    protocol: UDP
-    targetPort: 53
+    - name: dns-udp
+      port: 53
+      protocol: UDP
+      targetPort: dns-udp
+    - name: dns-tcp
+      port: 53
+      protocol: TCP
+      targetPort: dns-tcp
   selector:
     app: az-dns-forwarder
   type: LoadBalancer
-status:
-  loadBalancer: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: az-dns-forwarder
+  labels:
+    app.kubernetes.io/name: az-dns-forwarder
+    app.kubernetes.io/managed-by: containerization-assist
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: az-dns-forwarder

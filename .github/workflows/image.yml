@@ -1,0 +1,79 @@
+name: Build and publish DNS forwarder
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths:
+      - 'docker/**'
+      - '.github/workflows/image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test DNS over UDP and TCP
+        run: |
+          set -euo pipefail
+          docker build -t forwarder:test docker
+          container=$(docker run -d --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE \
+            --security-opt no-new-privileges --tmpfs /run/named:uid=10001 \
+            --tmpfs /var/cache/bind:uid=10001 --health-interval=1s forwarder:test)
+          trap 'docker logs "$container"; docker rm -f "$container"' EXIT
+          for _ in {1..15}; do
+            if [ "$(docker inspect -f '{{.State.Health.Status}}' "$container")" = healthy ]; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$container")" = healthy
+          docker exec "$container" dig @127.0.0.1 hostname.bind CH TXT +tcp +short +tries=1 +time=2 |
+            grep -Fx '"az-dns-forwarder"'
+          docker exec "$container" dig @127.0.0.1 -b 127.0.0.2 example.invalid A +tries=1 +time=2 +noall +comments |
+            grep -F 'status: REFUSED'
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    concurrency: publish-main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read pinned Alpine version
+        id: base
+        run: |
+          version=$(sed -n 's/^FROM alpine://p' docker/Dockerfile)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Expected a pinned Alpine patch version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.base.outputs.version }}
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ steps.base.outputs.version }}
+            ghcr.io/${{ github.repository }}:sha-${{ github.sha }}
+            ghcr.io/${{ github.repository }}:v1

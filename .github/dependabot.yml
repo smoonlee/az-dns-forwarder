@@ -5,3 +5,8 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
+  - package-ecosystem: "docker"
+    directory: "/docker"
+    schedule:
+      interval: "weekly"
+      day: "monday"
